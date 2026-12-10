@@ -35,6 +35,51 @@ def key(name):
         except Exception: pass
     if not v: raise ValueError('Configura '+name+' en Secrets')
     return v
+def safe_error(exc):
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        r = exc.response
+        from urllib.parse import urlsplit
+        host = urlsplit(r.url or '').hostname or 'Proveedor'
+        try:
+            body = r.json()
+            err = body.get('error', body.get('detail', {}))
+            msg = err.get('message', err.get('status', '')) if isinstance(err, dict) else str(err)
+        except Exception:
+            msg = ''
+        msg = str(msg)
+        for name in ('OPENAI_API_KEY','ANTHROPIC_API_KEY','GEMINI_API_KEY','XAI_API_KEY','ELEVEN_API_KEY','STUDIO_PASSWORD'):
+            try: msg = msg.replace(key(name), '[oculto]')
+            except ValueError: pass
+        import re
+        msg = re.sub(r'(?:sk-|sk_|AIza|xai-)[A-Za-z0-9_-]+', '[oculto]', msg)
+        return f'{host}: HTTP {r.status_code}. {msg[:600]}'
+    if isinstance(exc, requests.RequestException):
+        return 'Error de red o tiempo de espera. Intenta nuevamente.'
+    if isinstance(exc, ValueError):
+        return str(exc) if str(exc).startswith('Configura ') else 'Configuración o respuesta no válida.'
+    return type(exc).__name__
+
+def diagnose(provider):
+    configs = {
+        'OpenAI — Texto': ('https://api.openai.com/v1/models/', 'OPENAI', 'OPENAI_MODEL'),
+        'OpenAI — Imágenes': ('https://api.openai.com/v1/models/', 'OPENAI', 'OPENAI_IMAGE_MODEL'),
+        'Claude': ('https://api.anthropic.com/v1/models/', 'ANTHROPIC', 'ANTHROPIC_MODEL'),
+        'Gemini': ('https://generativelanguage.googleapis.com/v1beta/models/', 'GEMINI', 'GEMINI_MODEL'),
+        'Grok': ('https://api.x.ai/v1/models/', 'XAI', 'XAI_MODEL'),
+        'ElevenLabs': ('https://api.elevenlabs.io/v1/voices/', 'ELEVEN', 'ELEVEN_VOICE_ID'),
+    }
+    from urllib.parse import quote
+    url, prefix, modelkey = configs[provider]
+    model = key(modelkey)
+    token = key(prefix+'_API_KEY')
+    headers = {'Authorization': 'Bearer '+token}
+    if prefix == 'ANTHROPIC': headers = {'x-api-key':token,'anthropic-version':'2023-06-01'}
+    if prefix == 'GEMINI': headers = {'x-goog-api-key':token}
+    if prefix == 'ELEVEN': headers = {'xi-api-key':token}
+    r = requests.get(url+quote(model.removeprefix('models/'), safe=''), headers=headers, timeout=20)
+    r.raise_for_status()
+    return model
+
 def chat(prompt,provider):
     if provider=='Claude':
         return post('https://api.anthropic.com/v1/messages',{'x-api-key':key('ANTHROPIC_API_KEY'),'anthropic-version':'2023-06-01'},{'model':key('ANTHROPIC_MODEL'),'max_tokens':4096,'messages':[{'role':'user','content':prompt}]}).json()['content'][0]['text']
@@ -100,7 +145,18 @@ def bundle(folder):
             if p.is_file() and p.name!='concat.txt': z.write(p,p.name)
     return out.getvalue()
 
-st.title('AI Content Studio 0.2')
+st.title('AI Content Studio 0.2.1')
+with st.expander('Diagnóstico de conexiones API'):
+    st.caption('Consulta modelos o voz sin generar contenido. Un resultado correcto no garantiza saldo ni permisos de generación.')
+    providers = ['OpenAI — Texto','OpenAI — Imágenes','Claude','Gemini','Grok','ElevenLabs']
+    selected = st.selectbox('Proveedor para comprobar', providers)
+    if st.button('Comprobar conexión'):
+        try:
+            model = diagnose(selected)
+            st.success('Consulta correcta: '+model)
+        except Exception as exc:
+            st.error(safe_error(exc))
+
 st.caption('Producción automática · contenido no explícito · resultados privados de sesión')
 st.warning('Los archivos son temporales. Descarga los resultados. Mantén abierta la sesión durante la generación. Las llamadas API pueden tener coste.')
 mode=st.sidebar.radio('Estudio',['YouTube','Image Studio','Video Studio'])
@@ -138,8 +194,8 @@ if st.button('Generar automáticamente',type='primary',disabled=not (idea.strip(
             ff('-i',folder/'0.png','-vf',f'scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},zoompan=z=1.0+0.0005*on:x=iw/2-iw/zoom/2:y=ih/2-ih/zoom/2:d={seconds*25}:s={w}x{h}:fps=25','-t',seconds,'-an','-c:v','libx264','-preset','ultrafast','-threads','2','-pix_fmt','yuv420p',folder/'final.mp4')
         progress.progress(1,text='Finalizado'); st.success('Producción completada')
     except Exception as e:
-        st.error(f'Producción interrumpida: {type(e).__name__}. Comprueba modelos, créditos y permisos de API. Los archivos parciales se conservan en esta sesión.')
-        if isinstance(e,ValueError): st.info(str(e))
+        st.error('Producción interrumpida: '+safe_error(e))
+        st.info('Los archivos parciales se conservan en esta sesión.')
 if mode+'result' in st.session_state:
     folder=pathlib.Path(st.session_state[mode+'result'])
     if (folder/'final.mp4').exists(): st.video(str(folder/'final.mp4')); st.download_button('Descargar MP4',(folder/'final.mp4').read_bytes(),'video.mp4')
